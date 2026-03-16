@@ -1,0 +1,180 @@
+TỔNG HỢP CHI TIẾT CÁC LUỒNG (CRUD, AUTH, CART, ORDER)
+
+Mô tả chung
+- File chính điều phối routes: `routes/index.php` (tham số `action` trong query string)
+- Template chính: `views/main.php` (nạp view khách và admin)
+- Controllers chính: `controllers/*Controller.php` (HomeController, ProductController, CategoryController, UserController, DashboardController)
+- Models chính: `models/*.php` (Product, Category, User, Cart, CartDetail, Order, OrderDetail)
+- Các action trả về view bằng cách set `$title`, `$view` rồi `require_once PATH_VIEW . 'main.php'`
+
+Quy ước
+- Các route được gọi bằng `?action=...` (ví dụ `?action=admin-list-products`)
+- Các thao tác thay đổi dữ liệu đa phần dùng POST (tạo, cập nhật), nhưng có một số dùng GET (xóa, tăng/giảm số lượng trong giỏ) — đây là rủi ro bảo mật/semantics.
+
+1) LUỒNG `HomeController` (Client)
+- `index()` (Trang chủ)
+  - Gọi: `?action=/`
+  - Công việc: `Product::getList()` -> chọn 8 sản phẩm đầu `featuredProducts` -> render `views/client/home.php`
+  - Inputs: không
+  - Outputs: hiển thị carousel + khối sản phẩm nổi bật
+
+- `clientProducts()` (Danh sách sản phẩm)
+  - Gọi: `?action=client-list-products` (có thể kèm GET params: `search_name`, `search_category`, `search_min_price`, `search_max_price`)
+  - Công việc: Tạo mảng `$search` từ GET, gọi `Product::getList($search)`; `Category::getList()` -> render `views/client/products.php`
+  - Lưu ý: filter trên tên/danh mục/giá được áp dụng trong `Product::getList`
+
+- `detailProducts()`
+  - Gọi: `?action=client-detail-products&id=ID`
+  - Công việc: `Product::getOne(id)` -> `Product::getOther(product)` -> render `views/client/detail-products.php`
+
+- Giỏ hàng / Thanh toán (chi tiết)
+
+  1. Cart (Giỏ hàng) — các endpoint và luồng chi tiết
+
+  - Tham chiếu file & method
+    - Controller: `HomeController` (methods: `addtoCart`, `viewCart`, `minusCart`, `plusCart`, `deleteCart`)
+    - Models: `Cart`, `CartDetail`, `Product`
+    - Routes: `client-add-to-cart`, `client-view-cart`, `client-minus-cart-detail`, `client-plus-cart-detail`, `client-delete-cart-detail`
+
+  - `addtoCart()` (thêm sản phẩm vào giỏ)
+    - Hiện tại: Gọi bằng GET `?action=client-add-to-cart&id=ID&quantity=N` (BẮT BUỘC login)
+    - Steps chi tiết:
+      1. `ensureLoggedIn()` kiểm tra session user.
+      2. `Product::getOne(id)` để lấy thông tin sản phẩm (price, quantity kho).
+      3. Kiểm tra `quantity` từ request: phải là số nguyên > 0, và `quantity <= product.quantity`.
+      4. Lấy giỏ của user: `Cart::findCartByUserId(userId)`.
+        - Nếu chưa có: `Cart::insert(userId)` rồi `Cart::findCartByUserId(userId)` lại.
+      5. Tìm CartDetail với product: `CartDetail::findCartDetailByProduct(cartId, productId)`.
+        - Nếu tồn tại: kiểm tra `(existingQty + newQty) <= product.quantity` → nếu ok `CartDetail::update(...)` (hoặc update quantity).
+        - Nếu không tồn tại: `CartDetail::insert(cartId, productId, newQty)`.
+      6. Redirect về trang chi tiết sản phẩm với success message (hoặc lỗi nếu validation failed).
+
+    - Vấn đề & cải tiến khuyến nghị:
+      - Đổi sang POST và thêm CSRF token để tránh CSRF; sử dụng JSON API nếu dùng AJAX.
+      - Kiểm tra và sanitize `quantity` server-side.
+      - (Option) Sử dụng DB transaction nếu thao tác phức tạp.
+
+  - `viewCart()`
+    - Gọi: `?action=client-view-cart` (GET), hiển thị giỏ hiện tại của user.
+    - Steps: `Cart::findCartByUserId(userId)` -> nếu có `CartDetail::findCartDetailByCartId(cartId)` -> render view.
+
+  - `plusCart()` / `minusCart()` (tăng/giảm số lượng)
+    - Hiện tại: các route dùng GET `client-plus-cart-detail` / `client-minus-cart-detail` với `idCartDetail`.
+    - Steps:
+      1. `ensureLoggedIn()`.
+      2. `CartDetail::getOne(idCartDetail)` để lấy quantity hiện tại và `productQuantity`.
+      3. `plus`: nếu `quantity + 1 <= productQuantity` thì `CartDetail::updateCartDetail(id, quantity + 1)`.
+      4. `minus`: nếu `quantity - 1 > 0` thì `CartDetail::updateCartDetail(id, quantity - 1)`.
+      5. Redirect về view cart.
+
+    - Vấn đề & cải tiến:
+      - Chuyển thành POST (ví dụ `POST /cart/{id}/quantity`), thêm CSRF, hoặc cung cấp API JSON.
+      - Kiểm tra kĩ `productQuantity` ở server để tránh race condition (cập nhật cùng lúc nhiều request).
+
+  - `deleteCart()`
+    - Gọi: `?action=client-delete-cart-detail&idCartDetail=...`
+    - Steps: `CartDetail::delete(id)` -> redirect.
+    - Cải tiến: dùng POST form với confirm + CSRF.
+
+  2. Order (Thanh toán) — các endpoint và luồng chi tiết
+
+  - Tham chiếu file & method
+    - Controller: `HomeController` (methods: `pay`, `saveOrder`)
+    - Models: `Order`, `OrderDetail`, `CartDetail`, `Cart`, `Product`, `User`
+    - Routes: `client-pay` (GET), `client-save-order` (POST)
+
+  - `pay()` (GET)
+    - Hiển thị form thanh toán (thông tin người nhận prefilled từ `User::getOne(userId)` và giỏ hàng để review).
+    - Kiểm tra: nếu giỏ rỗng nên disable nút đặt hàng.
+
+  - `saveOrder()` (POST) — luồng tạo order (nên thực hiện trong DB transaction)
+    - Hiện tại: `client-save-order` thực hiện (POST) các bước: tính `total_money`, `Order::insert(...)`, lặp `OrderDetail::insert(...)`, xóa `CartDetail` và `Cart::delete(cartId)`.
+
+    - Luồng chi tiết (đề xuất an toàn):
+      1. `ensureLoggedIn()`.
+      2. Server-side validate `$_POST` (receiver_name, receiver_phone, receiver_address, receiver_email) — kiểm tra required + format.
+      3. Lấy `Cart` & `CartDetail` cho user; nếu rỗng -> error.
+      4. Bắt đầu transaction (`$pdo->beginTransaction()`).
+      5. Tính `total_money` dựa trên `CartDetail` (quantity * price).
+      6. Tạo order: `Order::insert(userId, total_money, date, receiver_... )` — phải trả về `$orderId` (hoặc `lastInsertId`).
+      7. Với mỗi `CartDetail`:
+         - Kiểm tra lại trạng thái tồn kho: `Product::getOne(productId)` và đảm bảo `quantity <= product.quantity`.
+         - Nếu đủ: `OrderDetail::insert(product_id, quantity, orderId, name, price)`.
+         - (Option) Cập nhật `Product::update` để giảm kho, nếu business yêu cầu.
+      8. Sau khi insert tất cả OrderDetail: Xóa tất cả `CartDetail::delete(id)` và `Cart::delete(cartId)`.
+      9. Commit transaction.
+      10. Redirect về trang thành công (hoặc home) với success message.
+
+    - Error handling:
+      - Nếu bất kỳ thao tác nào thất bại -> `rollback()` và trả về lỗi cho user.
+      - Xử lý khi một sản phẩm không còn đủ kho: rollback và báo cho user biết sản phẩm nào hết hàng.
+
+    - Bảo mật & cải tiến:
+      - Thêm CSRF token cho form `pay.php` và kiểm tra token trong `saveOrder()`.
+      - Thực hiện tất cả thao tác liên quan đến thay đổi dữ liệu trong transaction.
+      - Sử dụng prepared statements (hiện đang dùng PDO) và thêm input validation.
+      - Gửi email xác nhận / tạo record thông báo cho admin.
+
+    - Test cases:
+      - Đặt hàng thành công khi đủ kho -> orders + order_details tạo đúng, cart trống.
+      - Đặt hàng thất bại do sản phẩm bị hết -> rollback, cart giữ nguyên hoặc báo lỗi rõ ràng.
+      - Bảo vệ CSRF: gửi request thiếu token -> bị chặn.
+
+  - Ghi chú thêm
+    - Hiện code lưu order rồi xóa cart mà không dùng transaction -> nguy cơ inconsistent state.
+    - Nếu muốn giảm kho khi order thành công, nên cập nhật `products.quantity` trong cùng transaction để tránh oversell.
+    - Nên log audit (order created by user X at time Y) để dễ truy vết.
+
+
+
+2) LUỒNG `ProductController` (Admin CRUD)
+- `index()` -> `?action=admin-list-products` -> `Product::getList()` -> render `views/admin/list-product.php`
+- `create()`
+  - GET: render form `views/admin/create-poduct.php`
+  - POST: xử lý `$_FILES['image']` (nếu có) -> move_uploaded_file -> `Product::insert(...)` -> redirect list
+  - Lưu ý: path ảnh lưu là `assets/uploads/<timestamp><name>`; controller tự move file
+- `update()`
+  - GET: `?action=admin-update-products&id=ID` -> `Product::getOne(id)` -> render update view
+  - POST: lấy file mới (nếu có) -> xoá file cũ nếu cần -> move mới -> `Product::update(...)` -> redirect
+- `delete()`
+  - Gọi: `?action=admin-delete-products&id=ID` -> `Product::getOne(id)` -> unlink image nếu có -> `Product::delete(id)` -> redirect
+
+3) LUỒNG `CategoryController` (Admin CRUD)
+- `index()` -> list
+- `create()` -> GET/POST như product (tuy đơn giản hơn)
+- `update()` -> GET/POST
+- `delete()` -> `Category::delete(id)`
+
+4) LUỒNG `UserController` (Admin CRUD)
+- `index()` -> list
+- `create()`
+  - POST -> kiểm tra email tồn tại `User::findByEmail()` -> nếu không tồn tại -> `User::register(...)`
+  - Lưu ý: password lưu md5 (không an toàn, nên dùng bcrypt/password_hash)
+- `update()`
+  - GET: `User::getOne(id)` -> render form
+  - POST: kiểm tra `findByEmail($_POST['email'])` -> hiện code hiện báo lỗi nếu tìm thấy (BUG: không phân biệt user đang cập nhật => sẽ chặn nếu không thay đổi email). Cần sửa: nếu `findByEmail` trả về một record và `record['id'] != $_GET['id']` thì là conflict.
+  - Sau đó `User::update(...)`
+- `delete()`
+  - `?action=admin-delete-users&id=ID` -> `User::delete(id)` -> redirect
+
+5) Models quan trọng và lưu ý
+- `User`
+  - `register` dùng `md5` cho password (khuyến nghị: `password_hash`)
+  - `CheckLogin` so sánh `email` + `md5(password)`
+- `Product` / `Category` / `Cart` / `CartDetail` / `Order` / `OrderDetail`
+  - Hầu hết dùng PDO với prepared statements (điểm tốt)
+  - `Product::getList` hỗ trợ filter theo tên, danh mục, price range
+
+
+8) Test checklist (manual)
+- [ ] Tạo user admin, login
+- [ ] Truy cập `?action=admin-list-products` (phải yêu cầu admin)
+- [ ] Tạo product, kiểm tra ảnh upload và hiển thị
+- [ ] Thêm sản phẩm vào cart khi login, tăng/giảm, xóa
+- [ ] Thanh toán: submit form `client-save-order` -> check DB: orders + order_details, cart rỗng
+- [ ] Mô phỏng lỗi (hủy DB giữa chừng) để kiểm tra rollback transaction
+
+9) Nơi tôi có thể tiếp tục giúp (gợi ý)
+- Thực hiện PATCH tự động để: (A) khoá admin routes bằng role check, (B) sửa `UserController::update` để loại trừ chính user khi check email, (C) đổi hành động delete/plus/minus/add-to-cart sang POST + CSRF token, (D) bọc `saveOrder` trong transaction.
+
+Nếu bạn muốn, tôi sẽ tạo một bản patch cho (B) trước (sửa `UserController::update` logic và fix redirect), rồi tiếp tục (A) và (D). Chọn bước bạn muốn tôi làm tiếp (ví dụ: "B rồi A").
